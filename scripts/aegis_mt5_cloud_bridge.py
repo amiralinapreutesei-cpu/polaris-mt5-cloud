@@ -532,6 +532,74 @@ def publish_book_rows(
     return int(result.get("count") or 0)
 
 
+def build_m1_volume_rows(
+    symbol: str,
+    offset_seconds: int,
+    bars: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Converte barre M1 del Web Terminal in righe per market_volume_ingest."""
+    rows: list[dict[str, Any]] = []
+    if not isinstance(bars, list):
+        return rows
+    for bar in bars:
+        if not isinstance(bar, dict):
+            continue
+        try:
+            raw_time = int(bar.get("time") or 0)
+            tick_volume = int(bar.get("tick_volume") or 0)
+        except (TypeError, ValueError):
+            continue
+        if raw_time <= 0:
+            continue
+        utc_ts = raw_time - offset_seconds
+        try:
+            time_utc = (
+                datetime.fromtimestamp(utc_ts, tz=timezone.utc)
+                .isoformat(timespec="seconds")
+                .replace("+00:00", "Z")
+            )
+        except (OverflowError, OSError, ValueError):
+            continue
+        rows.append(
+            {
+                "symbol": symbol,
+                "timeframe": "M1",
+                "time_utc": time_utc,
+                "tick_volume": max(0, tick_volume),
+                "real_volume": 0,
+            }
+        )
+    return rows
+
+
+def publish_volume_rows(
+    url: str,
+    key: str,
+    token: str,
+    rows: list[dict[str, Any]],
+) -> int:
+    if not rows:
+        return 0
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    total = 0
+    for index in range(0, len(rows), 500):
+        chunk = rows[index : index + 500]
+        result = _http_json(
+            "POST",
+            f"{url}/rest/v1/rpc/market_volume_ingest",
+            headers,
+            {"p_token": token, "p_bars": chunk},
+        )
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise RuntimeError(f"market_volume_ingest non riuscito: {result}")
+        total += int(result.get("count") or 0)
+    return total
+
+
 async def load_symbol_configs(
     client: Any,
     canonical_symbols: list[str],
@@ -709,6 +777,194 @@ async def run_session(
             await asyncio.sleep(0.05)
 
 
+async def run_volume_session(
+    *,
+    url: str,
+    key: str,
+    token: str,
+    login: int,
+    password: str,
+    canonical_symbols: list[str],
+    explicit_map: dict[str, str],
+    interval_s: float,
+    deadline: float,
+    stop_event: asyncio.Event,
+    stats: dict[str, Any],
+) -> None:
+    if MT5WebClient is None:
+        raise RuntimeError("mt5-web-client non installato")
+    offset = server_offset_seconds()
+    client = MT5WebClient(
+        uri=os.environ.get("PYMT5_SERVER_URI") or DEFAULT_URI,
+        timeout=25.0,
+        auto_reconnect=False,
+        tick_price_mode="scaled",
+        rate_bar_format="standard",
+    )
+    disconnected = asyncio.Event()
+
+    def on_disconnect() -> None:
+        disconnected.set()
+
+    try:
+        client.on_disconnect(on_disconnect)
+    except Exception:  # noqa: BLE001
+        pass
+
+    async with client:
+        await client.login(login, password)
+        symbols = await client.load_symbols()
+        mapping = resolve_symbol_map(canonical_symbols, sorted(symbols.keys()), explicit_map)
+        if not mapping:
+            raise RuntimeError("Nessun simbolo mappato per il volume live")
+
+        # Seed iniziale: ultime ~65 barre M1 per avere subito uno storico live.
+        seed_end = int(time.time()) + offset + 120
+        seed_start = seed_end - 3900
+        seed_rows: list[dict[str, Any]] = []
+        for canonical, broker in mapping.items():
+            try:
+                bars = await client.get_rates(broker, 1, seed_start, seed_end, bar_format="standard")
+                seed_rows.extend(build_m1_volume_rows(canonical, offset, bars))
+            except Exception:  # noqa: BLE001
+                continue
+        if seed_rows:
+            try:
+                published = await asyncio.to_thread(
+                    publish_volume_rows, url, key, token, seed_rows
+                )
+                stats["volume_published_total"] = (
+                    stats.get("volume_published_total", 0) + published
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "mode": "cloud-volume",
+                            "warning": f"seed publish: {str(exc)[:200]}",
+                        }
+                    ),
+                    flush=True,
+                )
+
+        stats["volume_sessions"] = stats.get("volume_sessions", 0) + 1
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "mode": "cloud-volume",
+                    "connected": True,
+                    "symbols": list(mapping),
+                    "session": stats["volume_sessions"],
+                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+            ),
+            flush=True,
+        )
+
+        publish_error_at = 0.0
+        while time.monotonic() < deadline and not stop_event.is_set():
+            if disconnected.is_set() or not client.is_connected:
+                raise RuntimeError("Web Terminal disconnesso (volume)")
+            cycle_start = time.monotonic()
+            end = int(time.time()) + offset + 120
+            start = end - 300  # ultimi 5 minuti: barra corrente + chiusura minuto
+            rows: list[dict[str, Any]] = []
+            for canonical, broker in mapping.items():
+                try:
+                    bars = await client.get_rates(broker, 1, start, end, bar_format="standard")
+                    rows.extend(build_m1_volume_rows(canonical, offset, bars))
+                except Exception as exc:  # noqa: BLE001
+                    stats["volume_errors"] = stats.get("volume_errors", 0) + 1
+                    if time.monotonic() - publish_error_at >= 30.0:
+                        publish_error_at = time.monotonic()
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "mode": "cloud-volume",
+                                    "warning": f"rates {canonical}: {str(exc)[:160]}",
+                                }
+                            ),
+                            flush=True,
+                        )
+            if rows:
+                try:
+                    published = await asyncio.to_thread(
+                        publish_volume_rows, url, key, token, rows
+                    )
+                    stats["volume_published_total"] = (
+                        stats.get("volume_published_total", 0) + published
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if time.monotonic() - publish_error_at >= 30.0:
+                        publish_error_at = time.monotonic()
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "mode": "cloud-volume",
+                                    "warning": f"publish: {str(exc)[:200]}",
+                                }
+                            ),
+                            flush=True,
+                        )
+            elapsed = time.monotonic() - cycle_start
+            wait_for = max(0.05, interval_s - elapsed)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=wait_for)
+            except asyncio.TimeoutError:
+                pass
+
+
+async def run_volume_loop(
+    *,
+    url: str,
+    key: str,
+    token: str,
+    login: int,
+    password: str,
+    canonical_symbols: list[str],
+    explicit_map: dict[str, str],
+    interval_s: float,
+    deadline: float,
+    stop_event: asyncio.Event,
+    stats: dict[str, Any],
+) -> None:
+    last_error = ""
+    while time.monotonic() < deadline and not stop_event.is_set():
+        try:
+            await run_volume_session(
+                url=url,
+                key=key,
+                token=token,
+                login=login,
+                password=password,
+                canonical_symbols=canonical_symbols,
+                explicit_map=explicit_map,
+                interval_s=interval_s,
+                deadline=deadline,
+                stop_event=stop_event,
+                stats=stats,
+            )
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc)[:220]
+            if message != last_error:
+                last_error = message
+                print(
+                    json.dumps({"ok": False, "mode": "cloud-volume", "error": message}),
+                    flush=True,
+                )
+        if time.monotonic() < deadline and not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+            except asyncio.TimeoutError:
+                pass
+
+
 async def run_cloud_bridge() -> int:
     url, key, token = supabase_config()
     login_raw = (os.environ.get("PYMT5_LOGIN") or "").strip()
@@ -739,6 +995,12 @@ async def run_cloud_bridge() -> int:
         min(60_000, _env_int("MT5_CLOUD_BOOK_INTERVAL_MS", BOOK_PUBLISH_INTERVAL_MS)),
     )
     publish_interval_s = publish_interval_ms / 1000.0
+    volume_enabled = _env_flag("MT5_CLOUD_VOLUME_ENABLED", True)
+    volume_interval_s = max(
+        0.5,
+        min(10.0, _env_int("MT5_CLOUD_VOLUME_INTERVAL_MS", 1000)) / 1000.0,
+    )
+    volume_workers = max(1, min(3, _env_int("MT5_CLOUD_VOLUME_WORKERS", 2)))
     max_seconds = max(0, _env_int("MT5_CLOUD_MAX_SECONDS", 0))
     deadline = time.monotonic() + max_seconds if max_seconds > 0 else math.inf
 
@@ -756,41 +1018,74 @@ async def run_cloud_bridge() -> int:
             except Exception:  # noqa: BLE001
                 pass
 
-    stats: dict[str, Any] = {"published_total": 0, "book_updates": 0, "sessions": 0}
-    last_error = ""
-    while time.monotonic() < deadline and not stop_event.is_set():
-        try:
-            await run_session(
-                url=url,
-                key=key,
-                token=token,
-                login=login,
-                password=password,
-                canonical_symbols=canonical_symbols,
-                explicit_map=explicit_map,
-                depth=depth,
-                publish_interval_s=publish_interval_s,
-                deadline=deadline,
-                stop_event=stop_event,
-                stats=stats,
-            )
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:  # noqa: BLE001
-            message = str(exc)[:250]
-            if message != last_error:
-                last_error = message
-                print(
-                    json.dumps(
-                        {"ok": False, "mode": "cloud-book", "error": message},
-                    ),
-                    flush=True,
-                )
-        if time.monotonic() < deadline and not stop_event.is_set():
+    stats: dict[str, Any] = {
+        "published_total": 0,
+        "book_updates": 0,
+        "sessions": 0,
+        "volume_published_total": 0,
+        "volume_sessions": 0,
+    }
+
+    async def book_loop() -> None:
+        last_error = ""
+        while time.monotonic() < deadline and not stop_event.is_set():
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=4.0)
-            except asyncio.TimeoutError:
-                pass
+                await run_session(
+                    url=url,
+                    key=key,
+                    token=token,
+                    login=login,
+                    password=password,
+                    canonical_symbols=canonical_symbols,
+                    explicit_map=explicit_map,
+                    depth=depth,
+                    publish_interval_s=publish_interval_s,
+                    deadline=deadline,
+                    stop_event=stop_event,
+                    stats=stats,
+                )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                message = str(exc)[:250]
+                if message != last_error:
+                    last_error = message
+                    print(
+                        json.dumps(
+                            {"ok": False, "mode": "cloud-book", "error": message},
+                        ),
+                        flush=True,
+                    )
+            if time.monotonic() < deadline and not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+                except asyncio.TimeoutError:
+                    pass
+
+    tasks: list[asyncio.Task[Any]] = [asyncio.create_task(book_loop())]
+    if volume_enabled and canonical_symbols:
+        chunks = [canonical_symbols[i::volume_workers] for i in range(volume_workers)]
+        for chunk in chunks:
+            if chunk:
+                tasks.append(
+                    asyncio.create_task(
+                        run_volume_loop(
+                            url=url,
+                            key=key,
+                            token=token,
+                            login=login,
+                            password=password,
+                            canonical_symbols=chunk,
+                            explicit_map=explicit_map,
+                            interval_s=volume_interval_s,
+                            deadline=deadline,
+                            stop_event=stop_event,
+                            stats=stats,
+                        )
+                    )
+                )
+
+    await asyncio.gather(*tasks, return_exceptions=True)
 
     print(
         json.dumps(
@@ -801,6 +1096,8 @@ async def run_cloud_bridge() -> int:
                 "published_total": stats.get("published_total", 0),
                 "book_updates": stats.get("book_updates", 0),
                 "sessions": stats.get("sessions", 0),
+                "volume_published_total": stats.get("volume_published_total", 0),
+                "volume_sessions": stats.get("volume_sessions", 0),
             }
         ),
         flush=True,

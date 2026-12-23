@@ -272,6 +272,48 @@ class ConfigAndHelpersTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 cloud.publish_book_rows("https://x.supabase.co", "anon", "token", [{"symbol": "EURUSD"}])
 
+    def test_build_m1_volume_rows_converte_tempo_server_in_utc(self):
+        rows = cloud.build_m1_volume_rows(
+            "EURUSD",
+            7200,
+            [
+                {"time": 1798031460, "tick_volume": 12},
+                {"time": 1798031520, "tick_volume": 0},
+                {"time": 0, "tick_volume": 5},
+                {"time": "bad", "tick_volume": 1},
+            ],
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            rows[0],
+            {
+                "symbol": "EURUSD",
+                "timeframe": "M1",
+                "time_utc": "2026-12-23T11:11:00Z",
+                "tick_volume": 12,
+                "real_volume": 0,
+            },
+        )
+        self.assertEqual(rows[1]["time_utc"], "2026-12-23T11:12:00Z")
+        self.assertEqual(cloud.build_m1_volume_rows("EURUSD", 7200, None), [])
+
+    def test_publish_volume_rows_chiama_rpc_e_gestisce_errore(self):
+        with mock.patch.object(
+            cloud, "_http_json", return_value={"ok": True, "count": 3}
+        ) as http:
+            count = cloud.publish_volume_rows(
+                "https://x.supabase.co", "anon", "token", [{"symbol": "EURUSD"}]
+            )
+        self.assertEqual(count, 3)
+        args = http.call_args[0]
+        self.assertTrue(args[1].endswith("/rest/v1/rpc/market_volume_ingest"))
+        self.assertEqual(args[3]["p_token"], "token")
+        with mock.patch.object(cloud, "_http_json", return_value={"ok": False}):
+            with self.assertRaises(RuntimeError):
+                cloud.publish_volume_rows(
+                    "https://x.supabase.co", "anon", "token", [{"symbol": "EURUSD"}]
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
