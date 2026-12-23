@@ -734,10 +734,11 @@ async def run_cloud_bridge() -> int:
         canonical_symbols = [symbol for symbol in canonical_symbols if symbol in only]
     explicit_map = parse_symbol_map(os.environ.get("MT5_CLOUD_SYMBOL_MAP") or "")
     depth = max(1, min(MAX_DEPTH, _env_int("MT5_CLOUD_BOOK_DEPTH", DEFAULT_DEPTH)))
-    publish_interval_s = max(
-        0.25,
-        min(60.0, _env_int("MT5_CLOUD_BOOK_INTERVAL_MS", BOOK_PUBLISH_INTERVAL_MS)) / 1000.0,
+    publish_interval_ms = max(
+        250,
+        min(60_000, _env_int("MT5_CLOUD_BOOK_INTERVAL_MS", BOOK_PUBLISH_INTERVAL_MS)),
     )
+    publish_interval_s = publish_interval_ms / 1000.0
     max_seconds = max(0, _env_int("MT5_CLOUD_MAX_SECONDS", 0))
     deadline = time.monotonic() + max_seconds if max_seconds > 0 else math.inf
 
