@@ -1,0 +1,43 @@
+name: Polaris MT5 Cloud Book
+
+on:
+  schedule:
+    # Turni da ~5h45 ogni 4 ore: due sessioni si sovrappongono per ~1h45,
+    # cosi' il book resta aggiornato anche se un runner parte in ritardo.
+    - cron: "0 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: "Durata massima sessione in secondi (default 20700 = 5h45)"
+        required: false
+        default: "20700"
+
+permissions:
+  contents: read
+
+jobs:
+  book:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installa client MT5 Web Terminal (sola lettura)
+        run: python -m pip install --quiet "mt5-web-client==1.1.0"
+
+      - name: Pubblica Market Depth su Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          AEGIS_MT5_BRIDGE_TOKEN: ${{ secrets.AEGIS_MT5_BRIDGE_TOKEN }}
+          PYMT5_LOGIN: ${{ secrets.PYMT5_LOGIN }}
+          PYMT5_PASSWORD: ${{ secrets.PYMT5_PASSWORD }}
+          PYMT5_SERVER_URI: wss://web.metatrader.app/terminal
+          MT5_CLOUD_MAX_SECONDS: ${{ github.event.inputs.duration_seconds || '20700' }}
+          MT5_CLOUD_BOOK_INTERVAL_MS: "1000"
+          MT5_CLOUD_BOOK_DEPTH: "10"
+        run: python scripts/aegis_mt5_cloud_bridge.py
