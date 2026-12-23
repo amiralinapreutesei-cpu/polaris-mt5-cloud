@@ -28,7 +28,16 @@ Configurazione via ambiente:
   MT5_CLOUD_MAX_SECONDS (0 = infinito),
   MT5_CLOUD_BOOK_SYMBOLS (sottoinsieme opzionale, separate da virgola),
   MT5_CLOUD_SYMBOL_MAP (es. NAS100=US100),
-  MT5_CLOUD_SERVER_UTC_OFFSET_MINUTES (default: offset Europe/Bucharest).
+  MT5_CLOUD_SERVER_UTC_OFFSET_MINUTES (default: offset Europe/Bucharest),
+  MT5_CLOUD_H1_REFRESH_SECONDS (refresh barre H1 live, default 2, min 1).
+
+Volumi e tick: lo stesso bridge pubblica anche:
+  - barre M1 (~65 iniziali, poi aggiornate ogni secondo) e H1 (~300+ iniziali,
+    poi refresh configurabile) tramite ``market_volume_ingest``;
+  - tick bid/ask/last reali del Web Terminal (sottoscrizione cmd=7, push cmd=8)
+    tramite ``market_tick_ingest``, cosi il prezzo live di Analysis resta
+    aggiornato H24 anche a PC spento. I tick sono pubblicati a ~1 Hz e solo
+    quando cambiano; i volumi invariati non vengono ripubblicati.
 """
 
 from __future__ import annotations
@@ -75,6 +84,10 @@ OLD_HEADER_SIZE = 22
 OLD_LEVEL_SIZE = 16
 VOLUME_SCALE = 100_000_000.0
 BOOK_PUBLISH_INTERVAL_MS = 1000
+H1_REFRESH_INTERVAL_SECONDS = 2.0
+H1_SEED_HOURS = 480  # ~20 giorni di calendario: ~300+ barre H1 a mercato aperto
+H1_LIVE_LOOKBACK_HOURS = 2  # barra H1 in formazione + 2 chiuse
+MAX_VOLUME_STATE_KEYS = 5000
 
 # Fallback contrattuali se symbol_info non risponde: i simboli FX standard
 # MetaQuotes-Demo hanno contract_size 100000, i metalli 100.
@@ -114,6 +127,19 @@ class BookState:
     version: int = 0
     dirty: bool = False
     has_snapshot: bool = False
+
+
+@dataclass
+class TickState:
+    """Ultimo tick reale per simbolo, pronto per ``market_tick_ingest``."""
+
+    config: SymbolConfig
+    bid: float | None = None
+    ask: float | None = None
+    last: float | None = None
+    tick_time_ms: int | None = None
+    version: int = 0
+    dirty: bool = False
 
 
 def _u16(body: bytes, offset: int) -> int:
@@ -420,6 +446,199 @@ def build_book_row(state: BookState, depth: int = DEFAULT_DEPTH) -> dict[str, An
     }
 
 
+def _positive_price(value: Any) -> float | None:
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
+    return price
+
+
+def book_mid_price(state: BookState) -> float | None:
+    """Mid price reale dal book (stessa scala del bridge), None se non pronto."""
+    if not state.has_snapshot or not state.bids or not state.asks:
+        return None
+    scale = float(10 ** max(0, int(state.config.digits or 0)))
+    if scale <= 0:
+        return None
+    best_bid = max(state.bids) / scale
+    best_ask = min(state.asks) / scale
+    if best_bid <= 0 or best_ask <= 0 or best_ask < best_bid:
+        return None
+    return (best_bid + best_ask) / 2.0
+
+
+def tick_prices_plausible(state: BookState, tick: dict[str, Any]) -> bool:
+    """Scarta tick con prezzi incoerenti rispetto al book (es. scala errata).
+
+    Il book e' la reference verificata contro il feed live: un tick che si
+    discosta oltre il 50% dal mid viene scartato e conteggiato, evitando di
+    pubblicare prezzi corrotti se il formato tick del Web Terminal cambia.
+    """
+    mid = book_mid_price(state)
+    if mid is None:
+        return False
+    prices = [
+        _positive_price(tick.get(key))
+        for key in ("bid", "ask", "last")
+    ]
+    valid = [price for price in prices if price is not None]
+    if not valid:
+        return False
+    return all(0.5 <= price / mid <= 2.0 for price in valid)
+
+
+def apply_tick_record(state: TickState, tick: dict[str, Any], offset_seconds: int) -> bool:
+    """Aggiorna lo stato tick con un record pymt5 (prezzi gia' normalizzati).
+
+    I push MT5 possono essere parziali: i campi assenti/zero mantengono il
+    valore precedente. Restituisce True se almeno un dato utile e' cambiato.
+    """
+    if not isinstance(tick, dict):
+        return False
+    bid = _positive_price(tick.get("bid"))
+    ask = _positive_price(tick.get("ask"))
+    last = _positive_price(tick.get("last"))
+    changed = False
+    if bid is not None and bid != state.bid:
+        state.bid = bid
+        changed = True
+    if ask is not None and ask != state.ask:
+        state.ask = ask
+        changed = True
+    if last is not None and last != state.last:
+        state.last = last
+        changed = True
+
+    raw_time_ms = 0
+    try:
+        raw_time_ms = int(float(tick.get("tick_time_ms") or 0))
+    except (TypeError, ValueError):
+        raw_time_ms = 0
+    if raw_time_ms <= 0:
+        try:
+            raw_time_ms = int(float(tick.get("tick_time") or 0)) * 1000
+        except (TypeError, ValueError):
+            raw_time_ms = 0
+    if raw_time_ms > 0:
+        utc_ms = raw_time_ms - int(offset_seconds) * 1000
+        if utc_ms != state.tick_time_ms:
+            state.tick_time_ms = utc_ms
+            changed = True
+
+    if not changed:
+        return False
+    if state.bid is None and state.ask is None and state.last is None:
+        return False
+    state.version += 1
+    state.dirty = True
+    return True
+
+
+def build_tick_row(state: TickState) -> dict[str, Any] | None:
+    """Converte lo stato tick in una riga per ``market_tick_ingest``."""
+    if state.bid is None and state.ask is None and state.last is None:
+        return None
+    digits = max(0, int(state.config.digits or 0))
+
+    def rounded(value: float | None) -> float | None:
+        if value is None:
+            return None
+        return round(value, digits) if digits > 0 else value
+
+    bid = rounded(state.bid)
+    ask = rounded(state.ask)
+    last = rounded(state.last)
+    spread = None
+    if bid is not None and ask is not None and ask >= bid:
+        spread = round(ask - bid, 8)
+
+    tick_time = None
+    if state.tick_time_ms is not None:
+        try:
+            tick_time = (
+                datetime.fromtimestamp(state.tick_time_ms / 1000.0, tz=timezone.utc)
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z")
+            )
+        except (OverflowError, OSError, ValueError):
+            tick_time = None
+
+    return {
+        "symbol": state.config.symbol,
+        "broker_symbol": state.config.broker_symbol,
+        "bid": bid,
+        "ask": ask,
+        "last": last,
+        "spread": spread,
+        "tick_time": tick_time,
+        "source": "mt5-cloud",
+    }
+
+
+def volume_row_key(row: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(row.get("symbol") or "").strip().upper(),
+        str(row.get("timeframe") or "M1").strip().upper() or "M1",
+        str(row.get("time_utc") or "").strip(),
+    )
+
+
+def volume_row_value(row: dict[str, Any]) -> tuple[int, int]:
+    try:
+        tick_volume = int(row.get("tick_volume") or 0)
+    except (TypeError, ValueError):
+        tick_volume = 0
+    try:
+        real_volume = int(row.get("real_volume") or 0)
+    except (TypeError, ValueError):
+        real_volume = 0
+    return tick_volume, real_volume
+
+
+def filter_changed_volume_rows(
+    rows: list[dict[str, Any]],
+    published: dict[tuple[str, str, str], tuple[int, int]],
+) -> list[dict[str, Any]]:
+    """Tiene solo le barre nuove o con volume modificato rispetto all'ultimo invio."""
+    latest: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = volume_row_key(row)
+        if not key[0] or not key[2]:
+            continue
+        latest.pop(key, None)
+        latest[key] = row
+    changed: list[dict[str, Any]] = []
+    for key, row in latest.items():
+        if published.get(key) == volume_row_value(row):
+            continue
+        changed.append(row)
+    return changed
+
+
+def remember_volume_rows(
+    published: dict[tuple[str, str, str], tuple[int, int]],
+    rows: list[dict[str, Any]],
+    max_keys: int = MAX_VOLUME_STATE_KEYS,
+) -> None:
+    """Memorizza l'ultimo volume pubblicato per barra, con limite LRU semplice."""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = volume_row_key(row)
+        if not key[0] or not key[2]:
+            continue
+        published.pop(key, None)
+        published[key] = volume_row_value(row)
+    while len(published) > max(1, max_keys):
+        oldest = next(iter(published))
+        published.pop(oldest, None)
+
+
 def _env_flag(name: str, default: bool) -> bool:
     raw = (os.environ.get(name) or "").strip().lower()
     if not raw:
@@ -439,6 +658,25 @@ def _env_int(name: str, default: int) -> int:
         return int(float(raw))
     except ValueError:
         return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if math.isfinite(value) else default
+
+
+def h1_refresh_seconds() -> float:
+    """Intervallo di refresh delle barre H1 live (default 2s, minimo 1s)."""
+    return max(
+        1.0,
+        _env_float("MT5_CLOUD_H1_REFRESH_SECONDS", H1_REFRESH_INTERVAL_SECONDS),
+    )
 
 
 def _http_json(
@@ -532,12 +770,42 @@ def publish_book_rows(
     return int(result.get("count") or 0)
 
 
-def build_m1_volume_rows(
+def publish_tick_rows(
+    url: str,
+    key: str,
+    token: str,
+    rows: list[dict[str, Any]],
+) -> int:
+    if not rows:
+        return 0
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    total = 0
+    for index in range(0, len(rows), 100):
+        chunk = rows[index : index + 100]
+        result = _http_json(
+            "POST",
+            f"{url}/rest/v1/rpc/market_tick_ingest",
+            headers,
+            {"p_token": token, "p_ticks": chunk},
+        )
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise RuntimeError(f"market_tick_ingest non riuscito: {result}")
+        total += int(result.get("count") or len(chunk))
+    return total
+
+
+def build_volume_rows(
     symbol: str,
     offset_seconds: int,
     bars: list[dict[str, Any]] | None,
+    timeframe: str = "M1",
 ) -> list[dict[str, Any]]:
-    """Converte barre M1 del Web Terminal in righe per market_volume_ingest."""
+    """Converte barre del Web Terminal in righe per market_volume_ingest."""
+    normalized_timeframe = (timeframe or "M1").strip().upper() or "M1"
     rows: list[dict[str, Any]] = []
     if not isinstance(bars, list):
         return rows
@@ -563,13 +831,31 @@ def build_m1_volume_rows(
         rows.append(
             {
                 "symbol": symbol,
-                "timeframe": "M1",
+                "timeframe": normalized_timeframe,
                 "time_utc": time_utc,
                 "tick_volume": max(0, tick_volume),
                 "real_volume": 0,
             }
         )
     return rows
+
+
+def build_m1_volume_rows(
+    symbol: str,
+    offset_seconds: int,
+    bars: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Compatibilita': barre M1 del Web Terminal."""
+    return build_volume_rows(symbol, offset_seconds, bars, "M1")
+
+
+def build_h1_volume_rows(
+    symbol: str,
+    offset_seconds: int,
+    bars: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Barre H1 del Web Terminal."""
+    return build_volume_rows(symbol, offset_seconds, bars, "H1")
 
 
 def publish_volume_rows(
@@ -654,6 +940,7 @@ async def run_session(
         uri=os.environ.get("PYMT5_SERVER_URI") or DEFAULT_URI,
         timeout=25.0,
         auto_reconnect=False,
+        tick_price_mode="auto",
     )
     disconnected = asyncio.Event()
 
@@ -677,7 +964,30 @@ async def run_session(
         states: dict[int, BookState] = {
             config.symbol_id: BookState(config=config) for config in configs
         }
+        tick_states: dict[int, TickState] = {
+            config.symbol_id: TickState(config=config) for config in configs
+        }
         by_id = {config.symbol_id: config for config in configs}
+
+        def on_tick_push(ticks: Any) -> None:
+            if not isinstance(ticks, list):
+                return
+            for tick in ticks:
+                if not isinstance(tick, dict):
+                    continue
+                try:
+                    symbol_id = int(tick.get("symbol_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                state = tick_states.get(symbol_id)
+                if state is None:
+                    continue
+                book_state = states.get(symbol_id)
+                if book_state is None or not tick_prices_plausible(book_state, tick):
+                    stats["tick_rejected"] = stats.get("tick_rejected", 0) + 1
+                    continue
+                if apply_tick_record(state, tick, offset):
+                    stats["tick_updates"] = stats.get("tick_updates", 0) + 1
 
         def on_book_push(result: Any) -> None:
             body = getattr(result, "body", None)
@@ -700,6 +1010,23 @@ async def run_session(
         client.transport.on(CMD_BOOK_PUSH, on_book_push)
         symbol_ids = [config.symbol_id for config in configs]
         await client.subscribe_book(symbol_ids)
+        ticks_enabled = False
+        try:
+            client.on_tick(on_tick_push)
+            await client.subscribe_ticks(symbol_ids)
+            ticks_enabled = True
+        except Exception as exc:  # noqa: BLE001
+            stats["tick_subscribe_errors"] = stats.get("tick_subscribe_errors", 0) + 1
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "mode": "cloud-book",
+                        "warning": f"subscribe_ticks: {str(exc)[:180]}",
+                    }
+                ),
+                flush=True,
+            )
         stats["sessions"] = stats.get("sessions", 0) + 1
         print(
             json.dumps(
@@ -709,6 +1036,7 @@ async def run_session(
                     "connected": True,
                     "build": getattr(client, "server_build", None),
                     "symbols": [config.symbol for config in configs],
+                    "ticks": ticks_enabled,
                     "session": stats["sessions"],
                     "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 }
@@ -756,6 +1084,41 @@ async def run_session(
                                     ),
                                     flush=True,
                                 )
+                if ticks_enabled:
+                    dirty_ticks = [state for state in tick_states.values() if state.dirty]
+                    if dirty_ticks:
+                        tick_versions = {
+                            state.config.symbol_id: state.version for state in dirty_ticks
+                        }
+                        tick_rows = []
+                        for state in dirty_ticks:
+                            row = build_tick_row(state)
+                            if row is not None:
+                                tick_rows.append(row)
+                        if tick_rows:
+                            try:
+                                published_ticks = await asyncio.to_thread(
+                                    publish_tick_rows, url, key, token, tick_rows
+                                )
+                                stats["ticks_published_total"] = (
+                                    stats.get("ticks_published_total", 0) + published_ticks
+                                )
+                                for state in dirty_ticks:
+                                    if state.version == tick_versions[state.config.symbol_id]:
+                                        state.dirty = False
+                            except Exception as exc:  # noqa: BLE001
+                                if now - publish_error_at >= 30.0:
+                                    publish_error_at = now
+                                    print(
+                                        json.dumps(
+                                            {
+                                                "ok": False,
+                                                "mode": "cloud-tick",
+                                                "warning": f"publish ticks: {str(exc)[:220]}",
+                                            }
+                                        ),
+                                        flush=True,
+                                    )
                 next_publish = now + publish_interval_s
 
             if time.monotonic() - last_log >= 60.0:
@@ -767,8 +1130,13 @@ async def run_session(
                             "mode": "cloud-book",
                             "symbols": len(states),
                             "published_total": stats.get("published_total", 0),
+                            "ticks_published_total": stats.get("ticks_published_total", 0),
                             "book_updates": stats.get("book_updates", 0),
+                            "tick_updates": stats.get("tick_updates", 0),
+                            "tick_rejected": stats.get("tick_rejected", 0),
+                            "ticks_enabled": ticks_enabled,
                             "dirty": sum(1 for state in states.values() if state.dirty),
+                            "dirty_ticks": sum(1 for state in tick_states.values() if state.dirty),
                             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                         }
                     ),
@@ -790,6 +1158,7 @@ async def run_volume_session(
     deadline: float,
     stop_event: asyncio.Event,
     stats: dict[str, Any],
+    h1_refresh_s: float = H1_REFRESH_INTERVAL_SECONDS,
 ) -> None:
     if MT5WebClient is None:
         raise RuntimeError("mt5-web-client non installato")
@@ -818,16 +1187,48 @@ async def run_volume_session(
         if not mapping:
             raise RuntimeError("Nessun simbolo mappato per il volume live")
 
-        # Seed iniziale: ultime ~65 barre M1 per avere subito uno storico live.
+        # Seed iniziale: ultime ~65 barre M1 e ~300+ barre H1 (480h coprono
+        # ~20 giorni di calendario) per avere subito trend e profilo reali.
         seed_end = int(time.time()) + offset + 120
-        seed_start = seed_end - 3900
+        m1_seed_start = seed_end - 3900
+        h1_seed_start = seed_end - H1_SEED_HOURS * 3600
         seed_rows: list[dict[str, Any]] = []
+        published_volumes: dict[tuple[str, str, str], tuple[int, int]] = {}
         for canonical, broker in mapping.items():
             try:
-                bars = await client.get_rates(broker, 1, seed_start, seed_end, bar_format="standard")
+                bars = await client.get_rates(
+                    broker, 1, m1_seed_start, seed_end, bar_format="standard"
+                )
                 seed_rows.extend(build_m1_volume_rows(canonical, offset, bars))
-            except Exception:  # noqa: BLE001
-                continue
+            except Exception as exc:  # noqa: BLE001
+                stats["volume_errors"] = stats.get("volume_errors", 0) + 1
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "mode": "cloud-volume",
+                            "warning": f"seed M1 {canonical}: {str(exc)[:160]}",
+                        }
+                    ),
+                    flush=True,
+                )
+            try:
+                h1_bars = await client.get_rates(
+                    broker, 60, h1_seed_start, seed_end, bar_format="standard"
+                )
+                seed_rows.extend(build_h1_volume_rows(canonical, offset, h1_bars))
+            except Exception as exc:  # noqa: BLE001
+                stats["volume_errors"] = stats.get("volume_errors", 0) + 1
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "mode": "cloud-volume",
+                            "warning": f"seed H1 {canonical}: {str(exc)[:160]}",
+                        }
+                    ),
+                    flush=True,
+                )
         if seed_rows:
             try:
                 published = await asyncio.to_thread(
@@ -836,6 +1237,7 @@ async def run_volume_session(
                 stats["volume_published_total"] = (
                     stats.get("volume_published_total", 0) + published
                 )
+                remember_volume_rows(published_volumes, seed_rows)
             except Exception as exc:  # noqa: BLE001
                 print(
                     json.dumps(
@@ -864,6 +1266,10 @@ async def run_volume_session(
         )
 
         publish_error_at = 0.0
+        h1_refresh_s = (
+            max(1.0, h1_refresh_s) if math.isfinite(h1_refresh_s) else H1_REFRESH_INTERVAL_SECONDS
+        )
+        next_h1_refresh = time.monotonic() + h1_refresh_s
         while time.monotonic() < deadline and not stop_event.is_set():
             if disconnected.is_set() or not client.is_connected:
                 raise RuntimeError("Web Terminal disconnesso (volume)")
@@ -889,27 +1295,57 @@ async def run_volume_session(
                             ),
                             flush=True,
                         )
-            if rows:
-                try:
-                    published = await asyncio.to_thread(
-                        publish_volume_rows, url, key, token, rows
-                    )
-                    stats["volume_published_total"] = (
-                        stats.get("volume_published_total", 0) + published
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    if time.monotonic() - publish_error_at >= 30.0:
-                        publish_error_at = time.monotonic()
-                        print(
-                            json.dumps(
-                                {
-                                    "ok": False,
-                                    "mode": "cloud-volume",
-                                    "warning": f"publish: {str(exc)[:200]}",
-                                }
-                            ),
-                            flush=True,
+            if cycle_start >= next_h1_refresh:
+                next_h1_refresh = cycle_start + h1_refresh_s
+                h1_start = end - H1_LIVE_LOOKBACK_HOURS * 3600
+                for canonical, broker in mapping.items():
+                    try:
+                        h1_bars = await client.get_rates(
+                            broker, 60, h1_start, end, bar_format="standard"
                         )
+                        rows.extend(build_h1_volume_rows(canonical, offset, h1_bars))
+                    except Exception as exc:  # noqa: BLE001
+                        stats["volume_errors"] = stats.get("volume_errors", 0) + 1
+                        if time.monotonic() - publish_error_at >= 30.0:
+                            publish_error_at = time.monotonic()
+                            print(
+                                json.dumps(
+                                    {
+                                        "ok": False,
+                                        "mode": "cloud-volume",
+                                        "warning": f"rates H1 {canonical}: {str(exc)[:160]}",
+                                    }
+                                ),
+                                flush=True,
+                            )
+            if rows:
+                changed_rows = filter_changed_volume_rows(rows, published_volumes)
+                if len(changed_rows) < len(rows):
+                    stats["volume_unchanged"] = stats.get("volume_unchanged", 0) + (
+                        len(rows) - len(changed_rows)
+                    )
+                if changed_rows:
+                    try:
+                        published = await asyncio.to_thread(
+                            publish_volume_rows, url, key, token, changed_rows
+                        )
+                        stats["volume_published_total"] = (
+                            stats.get("volume_published_total", 0) + published
+                        )
+                        remember_volume_rows(published_volumes, changed_rows)
+                    except Exception as exc:  # noqa: BLE001
+                        if time.monotonic() - publish_error_at >= 30.0:
+                            publish_error_at = time.monotonic()
+                            print(
+                                json.dumps(
+                                    {
+                                        "ok": False,
+                                        "mode": "cloud-volume",
+                                        "warning": f"publish: {str(exc)[:200]}",
+                                    }
+                                ),
+                                flush=True,
+                            )
             elapsed = time.monotonic() - cycle_start
             wait_for = max(0.05, interval_s - elapsed)
             try:
@@ -931,6 +1367,7 @@ async def run_volume_loop(
     deadline: float,
     stop_event: asyncio.Event,
     stats: dict[str, Any],
+    h1_refresh_s: float = H1_REFRESH_INTERVAL_SECONDS,
 ) -> None:
     last_error = ""
     while time.monotonic() < deadline and not stop_event.is_set():
@@ -947,6 +1384,7 @@ async def run_volume_loop(
                 deadline=deadline,
                 stop_event=stop_event,
                 stats=stats,
+                h1_refresh_s=h1_refresh_s,
             )
         except asyncio.CancelledError:
             return
@@ -1001,6 +1439,7 @@ async def run_cloud_bridge() -> int:
         min(10.0, _env_int("MT5_CLOUD_VOLUME_INTERVAL_MS", 1000)) / 1000.0,
     )
     volume_workers = max(1, min(3, _env_int("MT5_CLOUD_VOLUME_WORKERS", 2)))
+    h1_refresh_s = h1_refresh_seconds()
     max_seconds = max(0, _env_int("MT5_CLOUD_MAX_SECONDS", 0))
     deadline = time.monotonic() + max_seconds if max_seconds > 0 else math.inf
 
@@ -1021,8 +1460,11 @@ async def run_cloud_bridge() -> int:
     stats: dict[str, Any] = {
         "published_total": 0,
         "book_updates": 0,
+        "ticks_published_total": 0,
+        "tick_updates": 0,
         "sessions": 0,
         "volume_published_total": 0,
+        "volume_unchanged": 0,
         "volume_sessions": 0,
     }
 
@@ -1081,6 +1523,7 @@ async def run_cloud_bridge() -> int:
                             deadline=deadline,
                             stop_event=stop_event,
                             stats=stats,
+                            h1_refresh_s=h1_refresh_s,
                         )
                     )
                 )
@@ -1095,9 +1538,14 @@ async def run_cloud_bridge() -> int:
                 "stopped": True,
                 "published_total": stats.get("published_total", 0),
                 "book_updates": stats.get("book_updates", 0),
+                "ticks_published_total": stats.get("ticks_published_total", 0),
+                "tick_updates": stats.get("tick_updates", 0),
+                "tick_rejected": stats.get("tick_rejected", 0),
                 "sessions": stats.get("sessions", 0),
                 "volume_published_total": stats.get("volume_published_total", 0),
+                "volume_unchanged": stats.get("volume_unchanged", 0),
                 "volume_sessions": stats.get("volume_sessions", 0),
+                "h1_refresh_seconds": h1_refresh_s,
             }
         ),
         flush=True,

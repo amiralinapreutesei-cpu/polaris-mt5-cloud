@@ -297,6 +297,47 @@ class ConfigAndHelpersTests(unittest.TestCase):
         self.assertEqual(rows[1]["time_utc"], "2026-12-23T11:12:00Z")
         self.assertEqual(cloud.build_m1_volume_rows("EURUSD", 7200, None), [])
 
+    def test_build_h1_volume_rows_e_timeframe_generico(self):
+        bars = [
+            {"time": 1798030800, "tick_volume": 345},
+            {"time": 1798034400, "tick_volume": 0},
+            {"time": 0, "tick_volume": 9},
+            {"time": "bad", "tick_volume": 1},
+        ]
+        h1_rows = cloud.build_h1_volume_rows("EURUSD", 7200, bars)
+        self.assertEqual(len(h1_rows), 2)
+        self.assertEqual(
+            h1_rows[0],
+            {
+                "symbol": "EURUSD",
+                "timeframe": "H1",
+                "time_utc": "2026-12-23T11:00:00Z",
+                "tick_volume": 345,
+                "real_volume": 0,
+            },
+        )
+        self.assertEqual(h1_rows[1]["time_utc"], "2026-12-23T12:00:00Z")
+        self.assertEqual(h1_rows[1]["tick_volume"], 0)
+        generic = cloud.build_volume_rows("XAUUSD", 0, [{"time": 1798030800, "tick_volume": 7}], "h1")
+        self.assertEqual(generic[0]["timeframe"], "H1")
+        self.assertEqual(generic[0]["symbol"], "XAUUSD")
+        self.assertEqual(generic[0]["time_utc"], "2026-12-23T13:00:00Z")
+        self.assertEqual(
+            cloud.build_volume_rows("EURUSD", 7200, [{"time": 1798031460, "tick_volume": 12}]),
+            cloud.build_m1_volume_rows("EURUSD", 7200, [{"time": 1798031460, "tick_volume": 12}]),
+        )
+        self.assertEqual(cloud.build_h1_volume_rows("EURUSD", 7200, None), [])
+
+    def test_h1_refresh_seconds_da_env_con_minimo(self):
+        with mock.patch.dict(os.environ, {"MT5_CLOUD_H1_REFRESH_SECONDS": ""}):
+            self.assertEqual(cloud.h1_refresh_seconds(), 2.0)
+        with mock.patch.dict(os.environ, {"MT5_CLOUD_H1_REFRESH_SECONDS": "0.2"}):
+            self.assertEqual(cloud.h1_refresh_seconds(), 1.0)
+        with mock.patch.dict(os.environ, {"MT5_CLOUD_H1_REFRESH_SECONDS": "3.5"}):
+            self.assertEqual(cloud.h1_refresh_seconds(), 3.5)
+        with mock.patch.dict(os.environ, {"MT5_CLOUD_H1_REFRESH_SECONDS": "bad"}):
+            self.assertEqual(cloud.h1_refresh_seconds(), 2.0)
+
     def test_publish_volume_rows_chiama_rpc_e_gestisce_errore(self):
         with mock.patch.object(
             cloud, "_http_json", return_value={"ok": True, "count": 3}
@@ -313,6 +354,142 @@ class ConfigAndHelpersTests(unittest.TestCase):
                 cloud.publish_volume_rows(
                     "https://x.supabase.co", "anon", "token", [{"symbol": "EURUSD"}]
                 )
+
+
+    def test_tick_record_costruisce_riga_con_tempo_utc_e_prezzi_parziali(self):
+        config = cloud.SymbolConfig(
+            symbol="EURUSD", broker_symbol="EURUSD", symbol_id=1, digits=5, contract_size=100000.0
+        )
+        state = cloud.TickState(config=config)
+        server_ms = int(datetime(2026, 12, 23, 14, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        changed = cloud.apply_tick_record(
+            state,
+            {"bid": 1.06812, "ask": 1.0682, "last": 0, "tick_time_ms": server_ms},
+            7200,
+        )
+        self.assertTrue(changed)
+        self.assertTrue(state.dirty)
+        self.assertEqual(state.version, 1)
+        row = cloud.build_tick_row(state)
+        self.assertEqual(row["symbol"], "EURUSD")
+        self.assertEqual(row["bid"], 1.06812)
+        self.assertEqual(row["ask"], 1.0682)
+        self.assertIsNone(row["last"])
+        self.assertAlmostEqual(row["spread"], 0.00008, places=8)
+        self.assertEqual(row["tick_time"], "2026-12-23T12:00:00.000Z")
+        self.assertEqual(row["source"], "mt5-cloud")
+        # Push parziale: aggiorna solo il bid e conserva ask/ora precedenti.
+        self.assertTrue(
+            cloud.apply_tick_record(state, {"bid": 1.06815, "ask": 0, "last": 0}, 7200)
+        )
+        self.assertEqual(state.bid, 1.06815)
+        self.assertEqual(state.ask, 1.0682)
+        self.assertEqual(state.version, 2)
+        # Stesso tick senza variazioni: non sporca lo stato.
+        self.assertFalse(
+            cloud.apply_tick_record(state, {"bid": 1.06815, "ask": 1.0682, "last": 0}, 7200)
+        )
+        self.assertFalse(cloud.apply_tick_record(state, {"bid": 0, "ask": 0, "last": 0}, 7200))
+        empty_state = cloud.TickState(config=config)
+        self.assertIsNone(cloud.build_tick_row(empty_state))
+
+    def test_tick_scartato_se_incoerente_col_book(self):
+        config = cloud.SymbolConfig(
+            symbol="EURUSD", broker_symbol="EURUSD", symbol_id=1, digits=5, contract_size=100000.0
+        )
+        state = cloud.BookState(config=config, has_snapshot=True)
+        state.bids = {106790: 1.0}
+        state.asks = {106792: 1.0}
+        self.assertAlmostEqual(cloud.book_mid_price(state), 1.06791, places=5)
+        self.assertTrue(
+            cloud.tick_prices_plausible(state, {"bid": 1.0679, "ask": 1.06795, "last": 0})
+        )
+        # Prezzo diviso erroneamente per 1e5 (scala sbagliata) -> scartato.
+        self.assertFalse(
+            cloud.tick_prices_plausible(state, {"bid": 0.000010679, "ask": 0.0000106795})
+        )
+        # Book non ancora pronto -> nessun tick pubblicato.
+        empty = cloud.BookState(config=config)
+        self.assertFalse(cloud.tick_prices_plausible(empty, {"bid": 1.0679, "ask": 1.06795}))
+
+    def test_publish_tick_rows_chiama_rpc_e_gestisce_errore(self):
+        with mock.patch.object(
+            cloud, "_http_json", return_value={"ok": True, "count": 2}
+        ) as http:
+            count = cloud.publish_tick_rows(
+                "https://x.supabase.co",
+                "anon",
+                "token",
+                [{"symbol": "EURUSD"}, {"symbol": "XAUUSD"}],
+            )
+        self.assertEqual(count, 2)
+        args = http.call_args[0]
+        self.assertEqual(args[0], "POST")
+        self.assertTrue(args[1].endswith("/rest/v1/rpc/market_tick_ingest"))
+        self.assertEqual(args[3]["p_token"], "token")
+        self.assertEqual(len(args[3]["p_ticks"]), 2)
+        with mock.patch.object(cloud, "_http_json", return_value={"ok": False}):
+            with self.assertRaises(RuntimeError):
+                cloud.publish_tick_rows(
+                    "https://x.supabase.co", "anon", "token", [{"symbol": "EURUSD"}]
+                )
+
+    def test_filtro_volumi_pubblica_solo_barre_modificate(self):
+        published = {}
+        row_open = {
+            "symbol": "EURUSD",
+            "timeframe": "M1",
+            "time_utc": "2026-12-23T11:12:00Z",
+            "tick_volume": 40,
+            "real_volume": 0,
+        }
+        row_closed = {
+            "symbol": "EURUSD",
+            "timeframe": "M1",
+            "time_utc": "2026-12-23T11:11:00Z",
+            "tick_volume": 12,
+            "real_volume": 0,
+        }
+        first = cloud.filter_changed_volume_rows([row_closed, row_open], published)
+        self.assertEqual(len(first), 2)
+        cloud.remember_volume_rows(published, first)
+        # Nessun cambiamento: zero righe da pubblicare.
+        self.assertEqual(
+            cloud.filter_changed_volume_rows(
+                [dict(row_closed), dict(row_open)], published
+            ),
+            [],
+        )
+        # Solo la barra in formazione cambia; deduplica anche duplicati nel batch.
+        updated_open = dict(row_open, tick_volume=41)
+        changed = cloud.filter_changed_volume_rows(
+            [dict(row_closed), updated_open, dict(updated_open)], published
+        )
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(volume_of(changed[0]), 41)
+        cloud.remember_volume_rows(published, changed)
+        self.assertEqual(published[("EURUSD", "M1", "2026-12-23T11:12:00Z")], (41, 0))
+
+    def test_remember_volume_rows_limita_le_chiavi(self):
+        published = {}
+        rows = [
+            {
+                "symbol": "EURUSD",
+                "timeframe": "M1",
+                "time_utc": f"2026-12-23T11:{index:02d}:00Z",
+                "tick_volume": index,
+                "real_volume": 0,
+            }
+            for index in range(4)
+        ]
+        cloud.remember_volume_rows(published, rows, max_keys=2)
+        self.assertEqual(len(published), 2)
+        self.assertNotIn(("EURUSD", "M1", "2026-12-23T11:00:00Z"), published)
+        self.assertIn(("EURUSD", "M1", "2026-12-23T11:03:00Z"), published)
+
+
+def volume_of(row):
+    return int(row["tick_volume"])
 
 
 if __name__ == "__main__":
