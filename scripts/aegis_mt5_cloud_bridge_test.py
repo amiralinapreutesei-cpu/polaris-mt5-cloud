@@ -434,6 +434,77 @@ class ConfigAndHelpersTests(unittest.TestCase):
                     "https://x.supabase.co", "anon", "token", [{"symbol": "EURUSD"}]
                 )
 
+    def test_build_cloud_mt5_payload_da_account_web_terminal(self):
+        payload = cloud.build_cloud_mt5_payload(
+            5060637999,
+            {
+                "balance": 100000.0,
+                "equity": 100025.5,
+                "currency": "USD",
+                "leverage": 100,
+                "account_name": "Demo Polaris",
+                "server_name": "MetaQuotes-Demo",
+                "company": "MetaQuotes Ltd.",
+                "server_build": 6416,
+            },
+            [
+                {
+                    "position_id": 42,
+                    "trade_symbol": "EURUSD",
+                    "trade_action": 0,
+                    "trade_volume": 10_000_000,
+                    "price_open": 1.07,
+                    "price_close": 1.071,
+                    "sl": 1.06,
+                    "tp": 0,
+                    "profit": 25.5,
+                    "storage": 0,
+                    "time_create": int(datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc).timestamp()),
+                    "comment": "demo",
+                }
+            ],
+            [],
+            7200,
+            now=datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(payload["account_login"], 5060637999)
+        self.assertEqual(payload["account_name"], "Demo Polaris")
+        self.assertEqual(payload["server"], "MetaQuotes-Demo")
+        self.assertEqual(payload["currency"], "USD")
+        self.assertEqual(payload["balance"], 100000.0)
+        self.assertEqual(payload["equity"], 100025.5)
+        self.assertEqual(payload["leverage"], 100)
+        self.assertEqual(payload["source"], "mt5-cloud")
+        self.assertEqual(payload["captured_at"], "2026-12-28T12:00:00Z")
+        self.assertEqual(len(payload["positions"]), 1)
+        self.assertEqual(payload["positions"][0]["symbol"], "EURUSD")
+        self.assertEqual(payload["positions"][0]["side"], "buy")
+        self.assertAlmostEqual(payload["positions"][0]["volume"], 0.1, places=4)
+        self.assertEqual(payload["positions"][0]["time"], "2026-12-28T10:00:00Z")
+        self.assertEqual(payload["risk_snapshot"]["initial_balance"], 10000.0)
+        self.assertEqual(payload["risk_snapshot"]["daily_loss"], 0.0)
+        self.assertEqual(payload["risk_snapshot"]["total_loss"], 0.0)
+        self.assertEqual(payload["pnl_today"]["open_positions"], 1)
+        self.assertFalse(payload["terminal"]["trade_allowed"])
+
+    def test_publish_mt5_snapshot_chiama_rpc_e_gestisce_errore(self):
+        with mock.patch.object(cloud, "_http_json", return_value={"ok": True, "id": 7}) as http:
+            snapshot_id = cloud.publish_mt5_snapshot(
+                "https://x.supabase.co",
+                "anon",
+                "token",
+                {"account_login": 1, "balance": 100.0},
+            )
+        self.assertEqual(snapshot_id, 7)
+        args = http.call_args[0]
+        self.assertEqual(args[0], "POST")
+        self.assertTrue(args[1].endswith("/rest/v1/rpc/aegis_mt5_ingest"))
+        self.assertEqual(args[3]["p_token"], "token")
+        self.assertEqual(args[3]["p_payload"]["account_login"], 1)
+        with mock.patch.object(cloud, "_http_json", return_value={"ok": False}):
+            with self.assertRaises(RuntimeError):
+                cloud.publish_mt5_snapshot("https://x.supabase.co", "anon", "token", {})
+
     def test_filtro_volumi_pubblica_solo_barre_modificate(self):
         published = {}
         row_open = {

@@ -88,6 +88,10 @@ H1_REFRESH_INTERVAL_SECONDS = 2.0
 H1_SEED_HOURS = 480  # ~20 giorni di calendario: ~300+ barre H1 a mercato aperto
 H1_LIVE_LOOKBACK_HOURS = 2  # barra H1 in formazione + 2 chiuse
 MAX_VOLUME_STATE_KEYS = 5000
+SNAPSHOT_INTERVAL_SECONDS = 60.0
+SNAPSHOT_INITIAL_BALANCE = 10000.0
+SNAPSHOT_DAILY_LOSS_PCT = 5.0
+SNAPSHOT_MAX_LOSS_PCT = 10.0
 
 # Fallback contrattuali se symbol_info non risponde: i simboli FX standard
 # MetaQuotes-Demo hanno contract_size 100000, i metalli 100.
@@ -798,6 +802,199 @@ def publish_tick_rows(
     return total
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _iso_from_server_epoch(value: Any, offset_seconds: int) -> str | None:
+    try:
+        raw = int(float(value or 0))
+    except (TypeError, ValueError):
+        return None
+    if raw <= 0:
+        return None
+    try:
+        return (
+            datetime.fromtimestamp(raw - int(offset_seconds), tz=timezone.utc)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _cloud_position_row(position: dict[str, Any], offset_seconds: int) -> dict[str, Any] | None:
+    if not isinstance(position, dict):
+        return None
+    symbol = str(position.get("trade_symbol") or position.get("symbol") or "").strip().upper()
+    if not symbol:
+        return None
+    action_raw = position.get("trade_action", position.get("type", 0))
+    try:
+        side = "buy" if int(action_raw or 0) == 0 else "sell"
+    except (TypeError, ValueError):
+        side = "buy"
+    volume_raw = _safe_float(position.get("trade_volume") or position.get("volume"))
+    volume = volume_raw / VOLUME_SCALE if volume_raw > 0 else 0.0
+    price_open = _safe_float(position.get("price_open"))
+    price_current = _safe_float(position.get("price_close")) or price_open
+    return {
+        "ticket": int(_safe_float(position.get("position_id") or position.get("ticket") or 0)),
+        "symbol": symbol,
+        "side": side,
+        "volume": round(volume, 4),
+        "price_open": price_open,
+        "price_current": price_current,
+        "sl": _safe_float(position.get("sl")),
+        "tp": _safe_float(position.get("tp")),
+        "profit": round(_safe_float(position.get("profit")), 2),
+        "swap": round(_safe_float(position.get("storage") or position.get("swap")), 2),
+        "time": _iso_from_server_epoch(position.get("time_create"), offset_seconds) or "",
+        "comment": str(position.get("comment") or "")[:120],
+    }
+
+
+def build_cloud_mt5_payload(
+    login: int,
+    account: dict[str, Any],
+    positions: list[dict[str, Any]] | None = None,
+    orders: list[dict[str, Any]] | None = None,
+    offset_seconds: int = 0,
+    *,
+    now: datetime | None = None,
+    initial_balance: float = SNAPSHOT_INITIAL_BALANCE,
+    daily_loss_pct: float = SNAPSHOT_DAILY_LOSS_PCT,
+    max_loss_pct: float = SNAPSHOT_MAX_LOSS_PCT,
+) -> dict[str, Any]:
+    """Costruisce il payload aegis_mt5_ingest dall'account Web Terminal (read-only)."""
+    captured = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    balance = _safe_float(account.get("balance"))
+    credit = _safe_float(account.get("credit"))
+    profit = _safe_float(account.get("profit") if account.get("profit") is not None else account.get("acc_profit"))
+    equity = _safe_float(account.get("equity"), balance + credit + profit)
+    if equity == 0.0:
+        equity = balance + credit + profit
+    margin = _safe_float(account.get("margin"))
+    margin_free = _safe_float(account.get("margin_free"), equity - margin)
+    margin_level = _safe_float(account.get("margin_level"))
+    leverage = int(_safe_float(account.get("leverage") or account.get("margin_leverage")))
+    currency = str(account.get("currency") or account.get("account_currency") or "USD").strip() or "USD"
+    name = str(account.get("name") or account.get("account_name") or "Conto Demo MetaQuotes").strip()
+    server = str(account.get("server") or account.get("server_name") or "MetaQuotes-Demo").strip()
+    company = str(account.get("company") or "MetaQuotes Ltd.").strip()
+
+    position_rows = [
+        row
+        for row in (_cloud_position_row(item, offset_seconds) for item in (positions or []))
+        if row is not None
+    ]
+    order_rows = [
+        row
+        for row in (_cloud_position_row(item, offset_seconds) for item in (orders or []))
+        if row is not None
+    ]
+    floating = round(sum(_safe_float(row.get("profit")) + _safe_float(row.get("swap")) for row in position_rows), 2)
+    initial = max(1.0, _safe_float(initial_balance, SNAPSHOT_INITIAL_BALANCE))
+    daily_pct = max(0.1, min(_safe_float(daily_loss_pct, SNAPSHOT_DAILY_LOSS_PCT), 100.0))
+    max_pct = max(0.1, min(_safe_float(max_loss_pct, SNAPSHOT_MAX_LOSS_PCT), 100.0))
+    daily_loss = max(0.0, balance - equity)
+    total_loss = max(0.0, initial - equity)
+    daily_limit = initial * daily_pct / 100.0
+    max_limit = initial * max_pct / 100.0
+
+    def percent(value: float) -> float:
+        return round(value / initial * 100.0, 2)
+
+    note = "Approssimato: snapshot read-only dal Web Terminal MetaQuotes-Demo (bridge cloud)."
+    return {
+        "captured_at": captured.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "account_login": int(login),
+        "account_name": name[:80],
+        "server": server[:80],
+        "company": company[:80],
+        "currency": currency[:8],
+        "balance": round(balance, 2),
+        "equity": round(equity, 2),
+        "margin": round(margin, 2),
+        "margin_free": round(margin_free, 2),
+        "margin_level": round(margin_level, 2),
+        "leverage": max(0, leverage),
+        "profit": round(profit, 2),
+        "initial_balance": round(initial, 2),
+        "positions": position_rows,
+        "orders": order_rows,
+        "closed_trades": [],
+        "open_positions": [],
+        "pnl_today": {
+            "time": captured.isoformat(timespec="seconds"),
+            "realized_today": 0.0,
+            "floating": floating,
+            "total_today": floating,
+            "balance": round(balance, 2),
+            "equity": round(equity, 2),
+            "currency": currency[:8],
+            "server": server[:80],
+            "open_positions": len(position_rows),
+            "note": note,
+        },
+        "risk_snapshot": {
+            "initial_balance": round(initial, 2),
+            "balance": round(balance, 2),
+            "equity": round(equity, 2),
+            "realized_today": 0.0,
+            "floating": floating,
+            "daily_loss": round(daily_loss, 2),
+            "daily_loss_limit": round(daily_limit, 2),
+            "daily_loss_used_pct": percent(daily_loss),
+            "daily_limit_pct": daily_pct,
+            "daily_buffer": round(max(0.0, daily_limit - daily_loss), 2),
+            "total_loss": round(total_loss, 2),
+            "total_loss_limit": round(max_limit, 2),
+            "total_loss_used_pct": percent(total_loss),
+            "max_limit_pct": max_pct,
+            "total_buffer": round(max(0.0, max_limit - total_loss), 2),
+            "open_positions": len(position_rows),
+            "note": note,
+        },
+        "terminal": {
+            "connected": True,
+            "name": "Polaris MT5 Cloud",
+            "server": server[:80],
+            "company": company[:80],
+            "build": int(_safe_float(account.get("server_build"))),
+            "trade_allowed": False,
+            "source": "mt5-cloud",
+        },
+        "source": "mt5-cloud",
+    }
+
+
+def publish_mt5_snapshot(
+    url: str,
+    key: str,
+    token: str,
+    payload: dict[str, Any],
+) -> int:
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    result = _http_json(
+        "POST",
+        f"{url}/rest/v1/rpc/aegis_mt5_ingest",
+        headers,
+        {"p_token": token, "p_payload": payload},
+    )
+    if not isinstance(result, dict) or not result.get("ok"):
+        raise RuntimeError(f"aegis_mt5_ingest non riuscito: {result}")
+    return int(result.get("id") or 0)
+
+
 def build_volume_rows(
     symbol: str,
     offset_seconds: int,
@@ -1047,12 +1244,57 @@ async def run_session(
         next_publish = time.monotonic()
         publish_error_at = 0.0
         last_log = time.monotonic()
+        snapshot_enabled = _env_flag("MT5_CLOUD_SNAPSHOT_ENABLED", True)
+        snapshot_interval_s = max(
+            10.0, _env_float("MT5_CLOUD_SNAPSHOT_INTERVAL_SECONDS", SNAPSHOT_INTERVAL_SECONDS)
+        )
+        next_snapshot = time.monotonic()
+        snapshot_error_at = 0.0
 
         while time.monotonic() < deadline and not stop_event.is_set():
             if disconnected.is_set() or not client.is_connected:
                 raise RuntimeError("Web Terminal disconnesso")
 
             now = time.monotonic()
+            if snapshot_enabled and now >= next_snapshot:
+                try:
+                    account = await client.get_account()
+                    if not isinstance(account, dict) or not account:
+                        raise RuntimeError("account_info vuoto")
+                    details = await client.get_positions_and_orders()
+                    positions = details.get("positions", []) if isinstance(details, dict) else []
+                    orders = details.get("orders", []) if isinstance(details, dict) else []
+                    snapshot_payload = build_cloud_mt5_payload(
+                        login,
+                        account,
+                        positions if isinstance(positions, list) else [],
+                        orders if isinstance(orders, list) else [],
+                        offset,
+                        initial_balance=max(
+                            1.0, _env_float("MT5_CLOUD_INITIAL_BALANCE", SNAPSHOT_INITIAL_BALANCE)
+                        ),
+                    )
+                    await asyncio.to_thread(
+                        publish_mt5_snapshot, url, key, token, snapshot_payload
+                    )
+                    stats["snapshot_published_total"] = (
+                        stats.get("snapshot_published_total", 0) + 1
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if now - snapshot_error_at >= 120.0:
+                        snapshot_error_at = now
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "mode": "cloud-snapshot",
+                                    "warning": f"snapshot: {str(exc)[:220]}",
+                                }
+                            ),
+                            flush=True,
+                        )
+                next_snapshot = time.monotonic() + snapshot_interval_s
+
             if now >= next_publish:
                 dirty = [state for state in states.values() if state.dirty]
                 if dirty:
@@ -1131,6 +1373,7 @@ async def run_session(
                             "symbols": len(states),
                             "published_total": stats.get("published_total", 0),
                             "ticks_published_total": stats.get("ticks_published_total", 0),
+                            "snapshot_published_total": stats.get("snapshot_published_total", 0),
                             "book_updates": stats.get("book_updates", 0),
                             "tick_updates": stats.get("tick_updates", 0),
                             "tick_rejected": stats.get("tick_rejected", 0),
@@ -1462,6 +1705,7 @@ async def run_cloud_bridge() -> int:
         "book_updates": 0,
         "ticks_published_total": 0,
         "tick_updates": 0,
+        "snapshot_published_total": 0,
         "sessions": 0,
         "volume_published_total": 0,
         "volume_unchanged": 0,
@@ -1541,6 +1785,7 @@ async def run_cloud_bridge() -> int:
                 "ticks_published_total": stats.get("ticks_published_total", 0),
                 "tick_updates": stats.get("tick_updates", 0),
                 "tick_rejected": stats.get("tick_rejected", 0),
+                "snapshot_published_total": stats.get("snapshot_published_total", 0),
                 "sessions": stats.get("sessions", 0),
                 "volume_published_total": stats.get("volume_published_total", 0),
                 "volume_unchanged": stats.get("volume_unchanged", 0),
