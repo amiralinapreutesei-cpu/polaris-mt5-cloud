@@ -5,6 +5,7 @@ name: Polaris Maintenance H24
     - cron: "*/15 * * * *"
     - cron: "15 * * * *"
     - cron: "30 2 * * *"
+    - cron: "40 2 * * *"
   workflow_dispatch:
     inputs:
       setup_cron:
@@ -110,6 +111,25 @@ jobs:
             exit 1
           fi
 
+      - name: Cloud bridge MT5 auto-heal
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/15 * * * *'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: cloud heal saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/maintenance?task=cloud-heal" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Cloud bridge heal ha risposto con HTTP $code."
+            exit 1
+          fi
+
       - name: Backup logico su Supabase Storage
         if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 2 * * *'
         run: |
@@ -126,5 +146,28 @@ jobs:
           cat response.json
           if [ "$code" != "200" ]; then
             echo "::error::Backup Aegis ha risposto con HTTP $code."
+            exit 1
+          fi
+
+      - name: Restore drill verifica backup
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '40 2 * * *'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: restore drill saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/maintenance?task=restore-drill" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Restore drill Aegis ha risposto con HTTP $code."
+            exit 1
+          fi
+          if grep -q '"ok":false' response.json; then
+            echo "::error::Restore drill Aegis non ha verificato il backup."
             exit 1
           fi
