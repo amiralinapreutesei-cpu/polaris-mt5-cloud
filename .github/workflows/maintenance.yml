@@ -1,0 +1,106 @@
+name: Polaris Maintenance H24
+
+"on":
+  schedule:
+    - cron: "*/15 * * * *"
+    - cron: "15 * * * *"
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  maintain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      APP_URL: https://polaris-topaz-three.vercel.app
+      MAINTENANCE_TOKEN: ${{ secrets.MAINTENANCE_TOKEN }}
+    steps:
+      - name: Health check sito e database
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/15 * * * *'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: health check saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/maintenance?task=health" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Health check manutenzione ha risposto HTTP $code."
+            exit 1
+          fi
+
+      - name: Refresh digest notizie
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/15 * * * *'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: refresh notizie saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/news/refresh" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" = "503" ]; then
+            echo "::warning::Refresh notizie non disponibile (HTTP 503)."
+            exit 0
+          fi
+          if [ "$code" != "200" ]; then
+            echo "::error::Refresh notizie ha risposto con HTTP $code."
+            exit 1
+          fi
+          if ! grep -q '"ok":true' response.json; then
+            echo "::warning::Refresh notizie completato con errori parziali."
+          fi
+
+      - name: Aegis agenti e Code Pilot
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '15 * * * *'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: agenti Aegis saltati."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/run" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Runtime Aegis ha risposto con HTTP $code."
+            exit 1
+          fi
+          if ! grep -q '"ok":true' response.json; then
+            echo "::error::Runtime Aegis non ok."
+            exit 1
+          fi
+
+      - name: Backup logico su Supabase Storage
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 2 * * *'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: backup saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/maintenance?task=backup" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Backup Aegis ha risposto con HTTP $code."
+            exit 1
+          fi
