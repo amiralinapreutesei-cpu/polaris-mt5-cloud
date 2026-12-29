@@ -12,6 +12,10 @@ name: Polaris Maintenance H24
         description: "Configura i job pg_cron H24 (una tantum)"
         required: false
         default: "false"
+      digest:
+        description: "Esegue anche il digest H24 owner (solo prova manuale)"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -127,6 +131,44 @@ jobs:
           cat response.json
           if [ "$code" != "200" ]; then
             echo "::error::Cloud bridge heal ha risposto con HTTP $code."
+            exit 1
+          fi
+
+      - name: Owner alerts sweep
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/15 * * * *'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: owner alerts saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/maintenance?task=alerts" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Owner alerts ha risposto con HTTP $code."
+            exit 1
+          fi
+
+      - name: Owner digest H24
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.digest == 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: digest saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/maintenance?task=digest" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Owner digest ha risposto con HTTP $code."
             exit 1
           fi
 
