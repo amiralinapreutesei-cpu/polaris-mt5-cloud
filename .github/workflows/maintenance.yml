@@ -32,6 +32,10 @@ name: Polaris Maintenance H24
         description: "Esegue il sync calendario e candele (solo prova manuale)"
         required: false
         default: "false"
+      github_watchdog:
+        description: "Esegue il watchdog GitHub di Aegis (solo prova manuale)"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -147,6 +151,25 @@ jobs:
           fi
           if ! grep -q '"ok":true' response.json; then
             echo "::error::Runtime Aegis non ok."
+            exit 1
+          fi
+
+      - name: Watchdog GitHub Actions
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.github_watchdog == 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: watchdog GitHub saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/github-watchdog" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Watchdog GitHub ha risposto con HTTP $code."
             exit 1
           fi
 
