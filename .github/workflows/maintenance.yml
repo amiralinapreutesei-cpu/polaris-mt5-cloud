@@ -16,6 +16,22 @@ name: Polaris Maintenance H24
         description: "Esegue anche il digest H24 owner (solo prova manuale)"
         required: false
         default: "false"
+      weekly_report:
+        description: "Esegue anche il report settimanale owner (solo prova manuale)"
+        required: false
+        default: "false"
+      forecast_eval:
+        description: "Esegue la valutazione previsioni Compass (solo prova manuale)"
+        required: false
+        default: "false"
+      paper_run:
+        description: "Esegue il job paper trading Edge Lab (solo prova manuale)"
+        required: false
+        default: "false"
+      apply_migrations:
+        description: "Applica le migration temporanee 20261230 (una tantum)"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -44,6 +60,25 @@ jobs:
           cat response.json
           if [ "$code" != "200" ]; then
             echo "::error::Setup pg_cron ha risposto HTTP $code."
+            exit 1
+          fi
+
+      - name: Applica migration 20261230
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.apply_migrations == 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: migration saltata."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/maintenance?task=apply-migrations-20261230" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Migration 20261230 ha risposto con HTTP $code."
             exit 1
           fi
 
@@ -169,6 +204,63 @@ jobs:
           cat response.json
           if [ "$code" != "200" ]; then
             echo "::error::Owner digest ha risposto con HTTP $code."
+            exit 1
+          fi
+
+      - name: Owner weekly report
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.weekly_report == 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: report settimanale saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/aegis/maintenance?task=weekly-report" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Owner weekly report ha risposto con HTTP $code."
+            exit 1
+          fi
+
+      - name: Forecast evaluation Compass
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.forecast_eval == 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: forecast evaluation saltata."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/compass/forecasts/evaluate" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Forecast evaluation ha risposto con HTTP $code."
+            exit 1
+          fi
+
+      - name: Paper trading Edge Lab
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.paper_run == 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$MAINTENANCE_TOKEN" ]; then
+            echo "::warning::MAINTENANCE_TOKEN non configurato: paper run saltato."
+            exit 0
+          fi
+          code=$(curl -sS --max-time 55 -o response.json -w '%{http_code}' \
+            -X POST "$APP_URL/api/edge-lab/paper/run" \
+            -H "Authorization: Bearer $MAINTENANCE_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          cat response.json
+          if [ "$code" != "200" ]; then
+            echo "::error::Paper trading run ha risposto con HTTP $code."
             exit 1
           fi
 
